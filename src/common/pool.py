@@ -4,13 +4,11 @@ sys.path.append(os.getcwd())
 
 from common import utils
 
-from math import log
-
 class IpPool():
 	def __init__(self, gateway_ip, netmask):
 		self.counter = 1;
 		self.gateway_ip = gateway_ip
-		self.max_hosts = int(log(utils.Utils.ip_to_int("255.255.255.255") ^ utils.Utils.ip_to_int(netmask), 2)) - 2;
+		self.max_hosts = (0xFFFFFFFF ^ utils.Utils.ip_to_int(netmask)) - 1;
 		print(self.max_hosts)
 		self.network_part = utils.Utils.ip_to_int(gateway_ip) & utils.Utils.ip_to_int(netmask);
 		if (utils.Utils.ip_to_int("255.255.255.255") ^ utils.Utils.ip_to_int(netmask)) == 0x0:
