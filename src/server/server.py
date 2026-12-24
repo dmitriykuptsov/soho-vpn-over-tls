@@ -49,6 +49,9 @@ from common import nat
 
 # Threading
 import threading
+from queue import Queue, Full
+from ipaddress import IPv4Network, IPv4Address
+from contextlib import suppress
 
 # Configuration
 import config
@@ -60,6 +63,16 @@ from time import sleep, time
 
 # Exit hook
 import atexit
+
+def endpoints(frame):
+	"""Return IPv4 endpoints for a complete Linux TUN frame with packet info."""
+	n = tun.PSEUDO_HEADER_SIZE
+	if len(frame) < n + 20 or frame[2:4] != b"\x08\x00" or frame[n] >> 4 != 4:
+		return None, None
+	size = int.from_bytes(frame[n+2:n+4], "big")
+	if size != len(frame) - n or not 20 <= (frame[n] & 15) * 4 <= size:
+		return None, None
+	return socket.inet_ntoa(frame[n+12:n+16]), socket.inet_ntoa(frame[n+16:n+20])
 
 class Server():
 
@@ -77,6 +90,9 @@ class Server():
 		"""
 
 		self.ip_pool = pool.IpPool(config["TUN_ADDRESS"], config["TUN_NETMASK"]);
+		self.sessions = {}
+		self.session_lock = threading.Lock()
+		self.subnet = IPv4Network((config["TUN_ADDRESS"], config["TUN_NETMASK"]), strict=False)
 
 		"""
 		Server configuration 
@@ -123,7 +139,19 @@ class Server():
 	"""
 	Main loop
 	"""
+	def dispatch(self):
+		while True:
+			frame = self.tun.read(self.tun_mtu)
+			_, dst = endpoints(frame)
+			with self.session_lock:
+				conn = self.sessions.get(dst)
+				if conn is not None and conn.sm.is_running():
+					# Never block the other sessions on a slow client.
+					with suppress(Full):
+						conn.outgoing.put_nowait(frame)
+
 	def loop(self):
+		threading.Thread(target=self.dispatch, daemon=True).start()
 		while True:
 			conn = None
 			try:
@@ -132,7 +160,7 @@ class Server():
 				self.client_socket = sock;
 				self.client_address = addr;
 				print("Got connection from %s" % (self.client_address[0]));
-				conn = Connection(sock, self.database, self.ip_pool, self.tun)
+				conn = Connection(sock, self.database, self)
 				self.client = threading.Thread(target = conn.loop);
 				self.client.start()
 				
@@ -148,11 +176,14 @@ class Server():
 
 class Connection():
 
-	def __init__(self, socket, database, ipool, tun):
+	def __init__(self, socket, database, server):
 		self.secure_socket_buffer = [];
 		self.client_socket = socket
 		self.database = database
-		self.ip_pool = ipool
+		self.server = server
+		self.client_ip = None
+		self.outgoing = Queue(maxsize=128)
+		self.ingress_lock = threading.Lock()
 
 		self.hostname = config["LISTEN_ADDRESS"];
 		self.port = config["LISTEN_PORT"];
@@ -165,7 +196,7 @@ class Connection():
 
 		self.data_timeout = time() + config["DATA_TIMEOUT"];
 
-		self.tun = tun
+		self.tun = server.tun
 
 		"""
 		Initialize state machine
@@ -180,7 +211,13 @@ class Connection():
 	def write_to_tun(self, payload):
 		if not payload:
 			return;
-		self.tun.write(bytes(bytearray(payload)));
+		frame = bytes(payload)
+		src, dst = endpoints(frame)
+		if src is None or (dst != self.tun_address and IPv4Address(dst) in self.server.subnet):
+			return
+		with self.ingress_lock:
+			if src == self.client_ip:
+				self.tun.write(frame)
 
 	"""
 	Writes data packet into secure socket
@@ -190,12 +227,7 @@ class Connection():
 			return;
 		userdata = packet.DataPacket();
 		userdata.set_payload(payload);
-		try:
-			self.client_socket.send(userdata.get_buffer());
-		except:
-			self.ip_pool.release_ip(self.client_ip);
-			os.system("ss --tcp state CLOSE-WAIT --kill")
-			raise Exception("Socket was closed");
+		self.client_socket.sendall(userdata.get_buffer())
 
 	"""
 	Reads data from secure socket
@@ -218,13 +250,19 @@ class Connection():
 			return None;
 		return userdata.get_payload();
 
-	"""
-	Reads data from TUN interface
-	"""
-	def read_from_tun(self):
-		buf = self.tun.read(self.tun_mtu);
-		return buf;
-	
+	def finish(self):
+		self.sm.unknown()
+		with self.ingress_lock, self.server.session_lock:
+			if self.server.sessions.get(self.client_ip) is self:
+				del self.server.sessions[self.client_ip]
+				self.server.ip_pool.release_ip(self.client_ip)
+			self.client_ip = None
+		with suppress(Full):
+			self.outgoing.put_nowait(None)
+		with suppress(OSError):
+			self.client_socket.shutdown(socket.SHUT_RDWR)
+		self.client_socket.close()
+
 	"""
 	TUN read loop
 	"""
@@ -234,12 +272,7 @@ class Connection():
 			try:
 				self.write_to_tun(self.read_from_secure_socket());
 			except:
-				print("Connection was closed TUN loop");
-				self.sm.unknown();
-				self.ip_pool.release_ip(self.client_ip);
-				self.client_socket.close();
-				os.system("ss --tcp state CLOSE-WAIT --kill")
-				#self.tun_thread.join();
+				self.finish()
 				break;
 
 	"""
@@ -248,13 +281,9 @@ class Connection():
 	def tls_loop(self):
 		while not self.sm.is_unknown():
 			try:
-				self.write_to_secure_socket(self.read_from_tun());
+				self.write_to_secure_socket(self.outgoing.get())
 			except:
-				print("Connection was closed TLS loop")
-				self.sm.unknown();
-				self.ip_pool.release_ip(self.client_ip);
-				self.client_socket.close();
-				os.system("ss --tcp state CLOSE-WAIT --kill")
+				self.finish()
 				break;
 	"""
 	Main loop
@@ -263,7 +292,6 @@ class Connection():
 		while True:
 			if self.sm.is_unknown():
 				self.sm.unknown();
-				self.ip_pool.release_ip(self.client_ip);
 				break;
 			elif self.sm.is_connected():
 				buf = None
@@ -275,8 +303,6 @@ class Connection():
 					print("Failed to read from socket...");
 					self.client_socket.close();
 					self.sm.unknown();
-					self.ip_pool.release_ip(self.client_ip);
-					os.system("ss --tcp state CLOSE-WAIT --kill")
 					continue;
 				
 				print("Received authentication packet...");
@@ -285,7 +311,6 @@ class Connection():
 					if p.get_type() != packet.PACKET_TYPE_AUTHENTICATION:
 						self.client_socket.close();
 						self.sm.unknown();
-						self.ip_pool.release_ip(self.client_ip);
 						continue;
 					if utils.Utils.check_buffer_is_empty(p.get_password()):
 						print("Invalid credentials");
@@ -297,7 +322,6 @@ class Connection():
 							print("Failed to write into socket...");
 						self.client_socket.close();
 						self.sm.unknown();
-						self.ip_pool.release_ip(self.client_ip);
 						continue;
 					if utils.Utils.check_buffer_is_empty(p.get_username()):
 						print("Invalid credentials");
@@ -309,7 +333,6 @@ class Connection():
 							print("Failed to write into socket...");
 						self.client_socket.close();
 						self.sm.unknown();
-						self.ip_pool.release_ip(self.client_ip);
 						continue;
 					if self.database.is_authentic(p.get_username(), p.get_password(), self.salt):
 						self.sm.authenticated();
@@ -320,7 +343,6 @@ class Connection():
 							print("Failed to write data into socket...");
 							self.client_socket.close();
 							self.sm.unknown();
-							self.ip_pool.release_ip(self.client_ip);
 					else:
 						try:
 							nack = packet.NegativeAcknowledgementPacket();
@@ -332,16 +354,19 @@ class Connection():
 						print("Invalid credentials were used");
 						self.client_socket.close();
 						self.sm.unknown();
-						self.ip_pool.release_ip(self.client_ip);
-						os.system("ss --tcp state CLOSE-WAIT --kill")
 				except:
 					self.client_socket.close();
 					self.sm.unknown();
-					self.ip_pool.release_ip(self.client_ip);
 					print("Could not parse data");
 			elif self.sm.is_authenticated():
 				print("Sending configuration data to the VPN client")
-				self.client_ip = self.ip_pool.lease_ip();
+				with self.server.session_lock:
+					self.client_ip = self.server.ip_pool.lease_ip()
+					if self.client_ip is not None:
+						self.server.sessions[self.client_ip] = self
+				if self.client_ip is None:
+					self.client_socket.close()
+					return
 				configuration = packet.ConfigurationPacket();
 				configuration.set_netmask(list(bytearray(self.tun_netmask, encoding="ASCII")));
 				configuration.set_default_gw(list(bytearray(self.tun_address, encoding="ASCII")));
@@ -349,14 +374,10 @@ class Connection():
 				configuration.set_ipv4_address(list(bytearray(self.client_ip, encoding="ASCII")));
 				configuration.set_mtu(list(struct.pack("I", self.tun_mtu)));
 				try:
-					self.client_socket.send(configuration.get_buffer());
+					self.client_socket.sendall(configuration.get_buffer())
 					self.sm.configured();
 				except:
-					self.sm.unknown();
-					self.client_socket.close();
-					self.ip_pool.release_ip(self.client_ip);
-					print("Failed to write into socket...");
-					os.system("ss --tcp state CLOSE-WAIT --kill")
+					self.finish()
 			elif self.sm.is_configured():
 				self.tun_thread = threading.Thread(target = self.tun_loop);
 				self.tls_thread = threading.Thread(target = self.tls_loop);
@@ -364,17 +385,13 @@ class Connection():
 				self.tun_thread.daemon = True;
 				self.tls_thread.daemon = True;
 				self.maintenance_thread.daemon = True;
+				self.sm.running();
 				self.tun_thread.start();
 				self.tls_thread.start();
 				self.maintenance_thread.start();
-				self.sm.running();
 			elif self.sm.is_running():
 				if self.data_timeout <= time():
-					self.sm.unknown()
-					self.ip_pool.release_ip(self.client_ip);
-					self.client_socket.close()
-					print("Connection was stalled in running state....")
-					os.system("ss --tcp state CLOSE-WAIT --kill")
+					self.finish()
 				sleep(10);
 
 	def maintenance_loop(self):
@@ -382,18 +399,10 @@ class Connection():
 		while True:
 			if self.sm.is_connected():
 				if time() > timeout:
-					#timeout = time() + 30 * 1000
-					self.client_socket.close()
-					self.sm.unknown()
-					self.ip_pool.release_ip(self.client_ip);
-					print("Connection timed out")
-					os.system("ss --tcp state CLOSE-WAIT --kill")
-					self.tun_thread.join();
-					self.tls_thread.join()
-					self.maintenance_thread.join();
-					break;
+					self.finish()
+					return
 			elif self.sm.is_unknown():
-				timeout = time() + 30 * 1000
+				return
 			sleep(1)
 
 # Start the server
