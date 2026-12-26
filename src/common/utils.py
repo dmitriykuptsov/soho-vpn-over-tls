@@ -1,10 +1,16 @@
+"""Convert IPv4 addresses and check buffers used by the VPN protocol."""
+
+
 class Utils():
-	
-	"""
-	Convert IP to integer
-	"""
+	"""Provide IPv4 conversions and checks for protocol buffers."""
+
 	@staticmethod
 	def ip_to_int(ip):
+		"""Convert a dotted-decimal IPv4 address to an integer.
+
+		>>> Utils.ip_to_int("192.168.0.1")
+		3232235521
+		"""
 		ip_i = 0;
 		ip = ip.split(".");
 		ip = [int(x) for x in ip];
@@ -15,18 +21,18 @@ class Utils():
 			i += 1;
 		return ip_i
 
-	"""
-	Converts integer to IP
-	"""
 	@staticmethod
 	def int_to_ip(ip):
+		"""Convert an integer to a dotted-decimal IPv4 address.
+
+		>>> Utils.int_to_ip(3232235521)
+		'192.168.0.1'
+		"""
 		return str((ip >> 24) & 0xFF) + "." + str((ip >> 16) & 0xFF) + "." + str((ip >> 8) & 0xFF) + "." + str(ip & 0xFF);
 
-	"""
-	Checks if the buffer is empty
-	"""
 	@staticmethod
 	def check_buffer_is_empty(buf):
+		"""Return True unless buf is a nonempty bytes or bytearray object."""
 		if buf == None:
 			return True;
 
@@ -37,8 +43,3 @@ class Utils():
 			return True;
 
 		return False;
-
-"""
-print(Utils.ip_to_int("192.168.0.1"));
-print(Utils.int_to_ip(Utils.ip_to_int("192.168.0.1")));
-"""

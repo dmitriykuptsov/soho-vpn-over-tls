@@ -15,6 +15,8 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+"""Accept VPN clients over TLS and route IPv4 traffic through a shared TUN device."""
+
 __author__ = "Dmitriy Kuptsov"
 __copyright__ = "Copyright 2020, strangebit"
 __license__ = "GPL"
@@ -23,19 +25,15 @@ __maintainer__ = "Dmitriy Kuptsov"
 __email__ = "dmitriy.kuptsov@gmail.com"
 __status__ = "development"
 
-# Network stuff
 import socket
 import ssl
 
-# Add current directory to Python path
 import sys
 import os
 sys.path.append(os.getcwd())
 
-# Structures
 import struct
 
-# Common helpers
 from common import packet
 from common import database
 from common import state
@@ -47,25 +45,25 @@ from common import dns
 from common import routing
 from common import nat
 
-# Threading
 import threading
 from queue import Queue, Full
 from ipaddress import IPv4Network, IPv4Address
 from contextlib import suppress
 
-# Configuration
 import config
-# Security functions
 from hashlib import sha256
 
-# Timing 
 from time import sleep, time
 
-# Exit hook
 import atexit
 
+
 def endpoints(frame):
-	"""Return IPv4 endpoints for a complete Linux TUN frame with packet info."""
+	"""Return the source and destination IPv4 addresses of a Linux TUN frame.
+
+	Expect the four-byte packet information header. Return (None, None)
+	if the frame is incomplete, has invalid lengths or does not carry IPv4.
+	"""
 	n = tun.PSEUDO_HEADER_SIZE
 	if len(frame) < n + 20 or frame[2:4] != b"\x08\x00" or frame[n] >> 4 != 4:
 		return None, None
@@ -74,29 +72,18 @@ def endpoints(frame):
 		return None, None
 	return socket.inet_ntoa(frame[n+12:n+16]), socket.inet_ntoa(frame[n+16:n+20])
 
+
 class Server():
+	"""Share a TUN device and an IPv4 address pool across TLS sessions."""
 
-	"""
-	Initializes the server
-	"""
 	def __init__(self, config, database):
-		"""
-		Initialize the database
-		"""
+		"""Set up the TLS listener, TUN device, address pool and forwarding rules."""
 		self.database = database;
-
-		"""
-		Initialize IP address pool
-		"""
 
 		self.ip_pool = pool.IpPool(config["TUN_ADDRESS"], config["TUN_NETMASK"]);
 		self.sessions = {}
 		self.session_lock = threading.Lock()
 		self.subnet = IPv4Network((config["TUN_ADDRESS"], config["TUN_NETMASK"]), strict=False)
-
-		"""
-		Server configuration 
-		"""
 
 		self.hostname = config["LISTEN_ADDRESS"];
 		self.port = config["LISTEN_PORT"];
@@ -107,10 +94,6 @@ class Server():
 		self.buffer_size = config["BUFFER_SIZE"];
 		self.salt = config["SALT"];
 
-		"""
-		Create secure socket and bind it to address and port
-		"""
-
 		self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLSv1_2);
 		self.ctx.load_cert_chain(config["CERTIFICATE_CHAIN"], config["PRIVATE_KEY"]);
 		self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0);
@@ -120,37 +103,29 @@ class Server():
 		self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
 		self.secure_sock = self.ctx.wrap_socket(self.sock, server_side=True);
 
-		"""
-		Create tun interface
-		"""
 		self.tun = tun.Tun(self.tun_name, self.tun_address, self.tun_netmask, self.tun_mtu);
 
-		"""
-		Configure NATing
-		"""
 		self.nat_ = nat.NAT();
 		self.nat_.enable_forwarding();
 		self.nat_.masquerade_tun_interface();
-		"""
-		Initialize secure socket buffer
-		"""
-		#self.secure_socket_buffer = [];
 
-	"""
-	Main loop
-	"""
 	def dispatch(self):
+		"""Queue each TUN frame for the session that owns its destination IP.
+
+		Drop frames without a running destination session or with a full
+		destination queue so that a slow client cannot stall other clients.
+		"""
 		while True:
 			frame = self.tun.read(self.tun_mtu)
 			_, dst = endpoints(frame)
 			with self.session_lock:
 				conn = self.sessions.get(dst)
 				if conn is not None and conn.sm.is_running():
-					# Never block the other sessions on a slow client.
 					with suppress(Full):
 						conn.outgoing.put_nowait(frame)
 
 	def loop(self):
+		"""Start the TUN dispatcher and handle each TLS session in a worker thread."""
 		threading.Thread(target=self.dispatch, daemon=True).start()
 		while True:
 			conn = None
@@ -163,20 +138,24 @@ class Server():
 				conn = Connection(sock, self.database, self)
 				self.client = threading.Thread(target = conn.loop);
 				self.client.start()
-				
+
 			except Exception as e:
 				print(e)
 				print("Could not open the socket...")
 				sleep(1);
 				continue;
-	
+
 	def exit_handler(self):
+		"""Disable IPv4 forwarding and remove the masquerading rule."""
 		self.nat_.disable_forwarding();
 		self.nat_.disable_masquerade_tun_interface();
 
+
 class Connection():
+	"""Manage authentication, address leasing and forwarding for one VPN client."""
 
 	def __init__(self, socket, database, server):
+		"""Initialize the session and its outgoing queue for an accepted TLS socket."""
 		self.secure_socket_buffer = [];
 		self.client_socket = socket
 		self.database = database
@@ -198,17 +177,15 @@ class Connection():
 
 		self.tun = server.tun
 
-		"""
-		Initialize state machine
-		"""
 		self.sm = state.StateMachine();
-	
+
 		self.sm.connected();
 
-	"""
-	Writes data to TUN interface
-	"""
 	def write_to_tun(self, payload):
+		"""Forward IPv4 frames only if their source matches the client lease.
+
+		Within the tunnel subnet, allow traffic only to the server gateway.
+		"""
 		if not payload:
 			return;
 		frame = bytes(payload)
@@ -219,20 +196,20 @@ class Connection():
 			if src == self.client_ip:
 				self.tun.write(frame)
 
-	"""
-	Writes data packet into secure socket
-	"""
 	def write_to_secure_socket(self, payload):
+		"""Wrap a TUN frame in a data packet and send it to the client."""
 		if not payload:
 			return;
 		userdata = packet.DataPacket();
 		userdata.set_payload(payload);
 		self.client_socket.sendall(userdata.get_buffer())
 
-	"""
-	Reads data from secure socket
-	"""
 	def read_from_secure_socket(self):
+		"""Read from TLS and return at most one encapsulated TUN frame.
+
+		Return None if the next packet is incomplete or lacks a payload.
+		Raise an exception if the peer closes the stream.
+		"""
 		buf = self.client_socket.recv(self.buffer_size);
 		self.data_timeout = time() + config["DATA_TIMEOUT"];
 		if len(buf) == 0:
@@ -251,6 +228,11 @@ class Connection():
 		return userdata.get_payload();
 
 	def finish(self):
+		"""Stop forwarding, release the session lease and close the TLS socket.
+
+		Check ownership before releasing the address so repeated cleanup
+		cannot remove another session that has since acquired it.
+		"""
 		self.sm.unknown()
 		with self.ingress_lock, self.server.session_lock:
 			if self.server.sessions.get(self.client_ip) is self:
@@ -263,11 +245,8 @@ class Connection():
 			self.client_socket.shutdown(socket.SHUT_RDWR)
 		self.client_socket.close()
 
-	"""
-	TUN read loop
-	"""
-
 	def tun_loop(self):
+		"""Read client packets from TLS and forward accepted frames to TUN."""
 		while not self.sm.is_unknown():
 			try:
 				self.write_to_tun(self.read_from_secure_socket());
@@ -275,20 +254,17 @@ class Connection():
 				self.finish()
 				break;
 
-	"""
-	TLS loop
-	"""
 	def tls_loop(self):
+		"""Send frames queued by the TUN dispatcher to this client over TLS."""
 		while not self.sm.is_unknown():
 			try:
 				self.write_to_secure_socket(self.outgoing.get())
 			except:
 				self.finish()
 				break;
-	"""
-	Main loop
-	"""
+
 	def loop(self):
+		"""Authenticate the client, assign its tunnel settings and monitor the session."""
 		while True:
 			if self.sm.is_unknown():
 				self.sm.unknown();
@@ -304,7 +280,7 @@ class Connection():
 					self.client_socket.close();
 					self.sm.unknown();
 					continue;
-				
+
 				print("Received authentication packet...");
 				p = packet.AuthenticationPacket(buf);
 				try:
@@ -317,7 +293,6 @@ class Connection():
 						try:
 							nack = packet.NegativeAcknowledgementPacket();
 							self.client_socket.send(nack.get_buffer());
-							#self.client_socket.close();
 						except:
 							print("Failed to write into socket...");
 						self.client_socket.close();
@@ -328,7 +303,6 @@ class Connection():
 						try:
 							nack = packet.NegativeAcknowledgementPacket();
 							self.client_socket.send(nack.get_buffer());
-							#self.client_socket.close();
 						except:
 							print("Failed to write into socket...");
 						self.client_socket.close();
@@ -347,8 +321,6 @@ class Connection():
 						try:
 							nack = packet.NegativeAcknowledgementPacket();
 							self.client_socket.send(nack.get_buffer());
-							#self.client_socket.close();
-							#self.sm.unknown();
 						except:
 							print("Failed to write into socket...");
 						print("Invalid credentials were used");
@@ -395,6 +367,7 @@ class Connection():
 				sleep(10);
 
 	def maintenance_loop(self):
+		"""Close the session if it remains in the connected state past its deadline."""
 		timeout = time() + 30 * 1000
 		while True:
 			if self.sm.is_connected():
@@ -405,7 +378,6 @@ class Connection():
 				return
 			sleep(1)
 
-# Start the server
 from config import config
 server = Server(config, database.FileDatabase("./server/database.dat"));
 atexit.register(server.exit_handler);

@@ -1,3 +1,5 @@
+"""Configure the VPN server connection and the local gateway network settings."""
+
 config = {
 	"SERVER_IP": "94.237.31.77", # Optional, if SERVER_HOSTNAME is registered in the DNS
 	"SERVER_PORT": 443,

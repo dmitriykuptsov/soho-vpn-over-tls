@@ -15,6 +15,8 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+"""Run the SOHO gateway that forwards traffic between a Linux TUN device and TLS."""
+
 __author__ = "Dmitriy Kuptsov"
 __copyright__ = "Copyright 2020, strangebit"
 __license__ = "GPL"
@@ -23,22 +25,17 @@ __maintainer__ = "Dmitriy Kuptsov"
 __email__ = "dmitriy.kuptsov@gmail.com"
 __status__ = "development"
 
-# Network stuff
 import socket
 import ssl
 
-# Add current directory to Python path
 import sys
 import os
 sys.path.append(os.getcwd())
 
-# Threading
 import threading
 
-# Structures
 import struct
 
-# Common helper classes
 from common import packet
 from common import database
 from common import state
@@ -50,43 +47,44 @@ from common import routing
 from common import dns
 from common import nat
 
-# Client configuration file
 import config
 
-# Exit hook
 import atexit
 
 import logging
 from logging.handlers import RotatingFileHandler
 
-# Configure logging to console and file
 logging.basicConfig(
     level=logging.DEBUG,
     format="%(asctime)s [%(levelname)s] %(message)s",
     handlers=[
-        RotatingFileHandler("vpn.log")#,
-        #logging.StreamHandler(sys.stdout)
+        RotatingFileHandler("vpn.log")
     ]
 );
 
-# Timing
 from time import sleep, time
 
+
 def get_default_gateway():
-    """Read the default gateway directly from /proc."""
+    """Return the first IPv4 default gateway in /proc/net/route, or None."""
     with open("/proc/net/route") as fh:
         for line in fh:
             fields = line.strip().split()
             if fields[1] != '00000000' or not int(fields[3], 16) & 2:
-                # If not default route or not RTF_GATEWAY, skip it
+                # RTF_GATEWAY (0x2) marks routes through a gateway.
                 continue
 
             return socket.inet_ntoa(struct.pack("<L", int(fields[2], 16)))
 
+
 class Client():
+	"""Manage the TLS connection and the local end of the VPN tunnel."""
+
 	def __init__(self, config):
-		"""
-		Secure socket and state machine initialization
+		"""Connect to the server over TLS and initialize the session.
+
+		Fill in missing server and gateway addresses in config using DNS
+		and the local routing table.
 		"""
 		self.ctx = ssl.create_default_context();
 		if config.get("CA_CERTIFICATE"):
@@ -96,7 +94,6 @@ class Client():
 			config["SERVER_IP"] = socket.gethostbyname(hostname)
 			logging.debug("Using %s as server IP ..." % config["SERVER_IP"])
 		self.sock = socket.create_connection((config["SERVER_IP"], config["SERVER_PORT"]));
-		#self.sock.settimeout(30)
 		self.ctx.check_hostname = True;
 		self.secure_socket = self.ctx.wrap_socket(self.sock, server_hostname=hostname, server_side=False);
 		self.sm = state.StateMachine();
@@ -112,46 +109,32 @@ class Client():
 		self.dns_server = config["DNS_SERVER"];
 		self.server_ip = config["SERVER_IP"];
 
-		"""
-		Initialize secure socket buffer
-		"""
 		self.secure_socket_buffer = [];
 
-		"""
-		Routing and DNS configurators
-		"""
 		self.routing_ = routing.Routing();
 		self.dns_ = dns.DNS();
 		self.nat_ = nat.NAT();
 
-	
 	def write_to_tun(self, payload):
-		"""
-		Writes data to TUN interface
-		"""
+		"""Write a nonempty frame from the server to the local TUN device."""
 		if not payload:
 			return;
 		self.tun.write(bytes(bytearray(payload)));
 
-	
 	def write_to_secure_socket(self, payload):
-		"""
-		Writes data packet into secure socket
-		"""
+		"""Wrap a TUN frame in a data packet and send it to the server."""
 		if not payload:
 			return;
-		#print("Got data on TUN interface");
 		userdata = packet.DataPacket();
-		#print("Writing %d bytes to socket" % (len(payload)))
 		userdata.set_payload(payload);
-		#print("Total packet length %d" % (len(userdata.get_buffer())));
 		self.secure_socket.send(userdata.get_buffer());
 		self.data_timeout = time() + config["DATA_TIMEOUT"];
 
-	
 	def read_from_secure_socket(self):
-		"""
-		Reads data from secure socket
+		"""Read from TLS and return at most one encapsulated TUN frame.
+
+		Return None if the next packet is incomplete or lacks a payload.
+		Raise an exception if the peer closes the stream.
 		"""
 		buf = bytearray(self.secure_socket.recv(self.buffer_size));
 		if len(buf) == 0:
@@ -161,7 +144,6 @@ class Client():
 		if len(self.secure_socket_buffer) <= packet.Packet.get_header_length():
 			return None;
 		packet_length = packet.Packet.get_total_length(self.secure_socket_buffer);
-		#print("Packet length %d" % (packet_length));
 		if packet_length > len(self.secure_socket_buffer):
 			return None;
 		buf = self.secure_socket_buffer[0:packet_length];
@@ -172,44 +154,36 @@ class Client():
 		return userdata.get_payload();
 
 	def read_from_tun(self):
-		"""
-		Reads data from TUN interface
-		"""
-		# https://stackoverflow.com/questions/43449664/why-the-leading-4bytes-data-missing-when-sending-raw-bytes-data-to-a-tap-device
+		"""Return a TUN frame including its four-byte packet information header."""
 		buf = bytearray(self.tun.read(self.tun_mtu));
 		return buf;
 
 	def tun_loop(self):
-		"""
-		TUN read loop
-		"""
+		"""Forward frames from the TLS connection to the local TUN device."""
 		logging.debug("Starting to read from TLS socket...")
 		while self.sm != None and not self.sm.is_stalled():
 			try:
 				self.write_to_tun(self.read_from_secure_socket());
 			except:
 				logging.debug("Connection was closed in TUN loop, please restart the client...")
-				#self.routing_.restore_default_route(self.default_gw);
 				self.sm.stalled();
 				self.tun.close();
 		logging.debug("TUN loop completed...")
 
 	def tls_loop(self):
-		"""
-		TLS loop
-		"""
+		"""Forward frames from the local TUN device to the TLS connection."""
 		logging.debug("Starting to read from tun device....")
 		while self.sm != None and not self.sm.is_stalled():
 			try:
 				self.write_to_secure_socket(self.read_from_tun());
 			except:
 				logging.debug("Connection was closed TLS loop, please restart the client...");
-				#self.routing_.restore_default_route(self.default_gw);
 				self.sm.stalled();
 				self.tun.close();
 		logging.debug("TLS loop completed...")
 
 	def status_loop(self):
+		"""Report the session state and worker status on the loopback interface."""
 		s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 		s.bind(("127.0.0.1", 9004))
 		s.listen(5)
@@ -232,9 +206,7 @@ class Client():
 		s.close()
 
 	def loop(self):
-		"""
-		Client's main loop
-		"""
+		"""Authenticate, configure the gateway and monitor the forwarding threads."""
 		while True:
 			if self.sm.is_unknown():
 				logging.debug("unknown....")
@@ -299,8 +271,6 @@ class Client():
 			elif self.sm.is_configured():
 				self.tun_thread = threading.Thread(target = self.tun_loop, daemon = True);
 				self.tls_thread = threading.Thread(target = self.tls_loop, daemon = True);
-				#self.tun_thread.daemon = True;
-				#self.tls_thread.daemon = True;
 				self.tun_thread.start();
 				self.tls_thread.start();
 				self.sm.running();
@@ -322,15 +292,14 @@ class Client():
 				break;
 
 	def exit_handler(self):
+		"""Restore the default route, remove masquerading and disable forwarding."""
 		self.routing_.restore_default_route(self.default_gw);
 		self.nat_.disable_masquerade_tun_interface();
 		self.nat_.disable_forwarding();
 
-# Start the client
 from config import config
 client = Client(config);
 
-# Register exit hook
 atexit.register(client.exit_handler);
 thread_status = threading.Thread(target=client.status_loop, daemon = True);
 thread_status.start()

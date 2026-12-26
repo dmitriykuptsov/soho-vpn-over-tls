@@ -1,3 +1,5 @@
+"""Track the connection states shared by the VPN client and server."""
+
 VPN_TLS_STATE_UNKONWN                = 0x1;
 VPN_TLS_STATE_CONNECTED              = 0x2;
 VPN_TLS_STATE_WAITING_AUTHENTICATION = 0x3;
@@ -6,108 +8,86 @@ VPN_TLS_STATE_CONFIGURED             = 0x5;
 VPN_TLS_STATE_RUNNING                = 0x6;
 VPN_TLS_STATE_STALLED                = 0x7;
 
-"""
-VPN over TLS state
-"""
-class State():
 
-	"""
-	Initializes the state
-	"""
+class State():
+	"""Store the numeric state of a VPN session."""
+
 	def __init__(self):
+		"""Start with an unknown connection state."""
 		self.state = VPN_TLS_STATE_UNKONWN;
 
-	"""
-	Returns current state of connection
-	"""
 	def get_state(self):
+		"""Return the current numeric state."""
 		return self.state;
 
 	def set_state(self, state = VPN_TLS_STATE_UNKONWN):
+		"""Set the numeric state, defaulting to unknown."""
 		self.state = state;
 
 
-"""
-State machine
-"""
 class StateMachine():
+	"""Query and update the stages of a VPN connection."""
+
 	def __init__(self):
+		"""Start a session in the unknown state."""
 		self.state = State();
 
-	"""
-	Checks if the state is unkown
-	"""
 	def is_unknown(self):
+		"""Return whether the session is in the unknown state."""
 		return self.state.get_state() == VPN_TLS_STATE_UNKONWN;
 
-	"""
-	Checks if the state is connected
-	"""
 	def is_connected(self):
+		"""Return whether the TLS connection is ready for authentication."""
 		return self.state.get_state() == VPN_TLS_STATE_CONNECTED;
 
-	"""
-	Checks if the state is authenticated
-	"""
 	def is_authenticated(self):
+		"""Return whether authentication succeeded and configuration is pending."""
 		return self.state.get_state() == VPN_TLS_STATE_AUTHENTICATED;
 
-	"""
-	Checks if wether we are waiting for authentication result
-	"""
 	def is_waiting_for_authentication(self):
+		"""Return whether the client is awaiting an authentication reply."""
 		return self.state.get_state() == VPN_TLS_STATE_WAITING_AUTHENTICATION;
 
-	"""
-	Checks if the state is configured
-	"""
 	def is_configured(self):
+		"""Return whether the tunnel is configured and ready to start forwarding."""
 		return self.state.get_state() == VPN_TLS_STATE_CONFIGURED;
 
-	"""
-	Checks if the state is running
-	"""
 	def is_running(self):
+		"""Return whether the session is in the forwarding state."""
 		return self.state.get_state() == VPN_TLS_STATE_RUNNING;
 
 	def is_stalled(self):
+		"""Return whether the connection has stalled."""
 		return self.state.get_state() == VPN_TLS_STATE_STALLED;
 
 	def unknown(self):
+		"""Reset the session to the unknown state."""
 		self.state.set_state(VPN_TLS_STATE_UNKONWN);
 
-	"""
-	Transition the state to connected
-	"""
 	def connected(self):
+		"""Mark the TLS connection as ready for authentication."""
 		self.state.set_state(VPN_TLS_STATE_CONNECTED);
 
-	"""
-	Waiting for authentication to complete
-	"""
 	def waiting_for_authentication(self):
+		"""Mark the client as awaiting an authentication reply."""
 		self.state.set_state(VPN_TLS_STATE_WAITING_AUTHENTICATION);
 
-	"""
-	Transition the state to authenticated
-	"""
 	def authenticated(self):
+		"""Mark authentication as complete."""
 		self.state.set_state(VPN_TLS_STATE_AUTHENTICATED);
 
-	"""
-	Transition the state to configured
-	"""
 	def configured(self):
+		"""Mark tunnel configuration as complete."""
 		self.state.set_state(VPN_TLS_STATE_CONFIGURED);
 
-	"""
-	Transition the state to running
-	"""
 	def running(self):
+		"""Mark the session as forwarding traffic."""
 		self.state.set_state(VPN_TLS_STATE_RUNNING);
 
 	def stalled(self):
+		"""Mark the session as stalled."""
 		self.state.set_state(VPN_TLS_STATE_STALLED);
 
 	def __str__(self):
+		"""Return the numeric state as a string."""
 		return str(self.state.get_state())

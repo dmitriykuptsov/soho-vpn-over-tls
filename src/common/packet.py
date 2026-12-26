@@ -1,4 +1,26 @@
-# Packet lengths
+"""Encode and decode VPN control and data packets.
+
+Each packet starts with a two-byte type and a two-byte body length. The body
+contains attributes with a one-byte type, a three-byte length and a value.
+Lengths are in bytes and exclude the corresponding header. All header fields
+use network byte order.
+
+>>> auth = AuthenticationPacket()
+>>> auth.set_username(b"guest")
+>>> auth.set_password(b"example")
+>>> bytes(AuthenticationPacket(auth.get_buffer()).get_username())
+b'guest'
+>>> config = ConfigurationPacket()
+>>> config.set_ipv4_address(b"10.0.0.2")
+>>> bytes(config.get_ipv4_address())
+b'10.0.0.2'
+>>> data = DataPacket()
+>>> data.set_payload(b"payload")
+>>> bytes(DataPacket(data.get_buffer()).get_payload())
+b'payload'
+"""
+
+# Packet header field sizes and offsets
 PACKET_LENGTH_FIELD_LENGTH = 0x2;
 PACKET_TYPE_FIELD_LENGTH   = 0x2;
 
@@ -8,7 +30,7 @@ PACKET_LENGTH_FIELD_OFFSET = 0x2;
 # Offset for the attributes
 PACKET_ATTR_OFFSET         = 0x4;
 
-# Attrbute fields lengths and offsets
+# Attribute field lengths and offsets
 ATTR_TYPE_FIELD_LENGTH     = 0x1;
 ATTR_LENGTH_FIELD_LENGTH   = 0x3;
 ATTR_LENGTH_FIELD_OFFSET   = 0x1;
@@ -32,65 +54,50 @@ PACKET_TYPE_NACK           = 0x5;
 PACKET_TYPE_PING           = 0x6;
 PACKET_TYPE_PONG           = 0x7;
 
-# Import structures
 import struct
 
-"""
-General packet 
-"""
+
 class Packet():
-	"""
-	Initializes the buffer
-	"""
+	"""Represent a VPN packet with a fixed header and variable-length attributes."""
+
 	def __init__(self, buf = None):
+		"""Use the supplied buffer or allocate an empty packet header."""
 		if not buf:
 			self.buf = [0] * (PACKET_LENGTH_FIELD_LENGTH + PACKET_TYPE_FIELD_LENGTH);
 		else:
 			self.buf = buf;
 
-	"""
-	Gets the buffer
-	"""
 	def get_buffer(self):
+		"""Return a bytearray copy of the complete packet."""
 		return bytearray(self.buf);
 
-	"""
-	Sets packet type
-	"""
 	def set_type(self, type):
+		"""Write the two-byte packet type in network byte order."""
 		self.buf[PACKET_TYPE_FIELD_OFFSET] = (type >> 8) & 0xFF;
 		self.buf[PACKET_TYPE_FIELD_OFFSET + 1] = (type & 0xFF);
 
-	"""
-	Gets the type of the packet
-	"""
 	def get_type(self):
+		"""Return the numeric type from the packet header."""
 		return (
 			((self.buf[PACKET_TYPE_FIELD_OFFSET] << 8)) +
 			(self.buf[PACKET_TYPE_FIELD_OFFSET + 1] & 0xFF)
 		);
 
-	"""
-	Sets length
-	"""
 	def set_length(self, length):
+		"""Write the packet body length in bytes, excluding the header."""
 		self.buf[PACKET_LENGTH_FIELD_OFFSET] = (length >> 8) & 0xFF;
 		self.buf[PACKET_LENGTH_FIELD_OFFSET + 1] = (length & 0xFF);
 
-	"""
-	Gets length
-	"""
 	def get_length(self):
+		"""Return the declared packet body length in bytes."""
 		return (
 			((self.buf[PACKET_LENGTH_FIELD_OFFSET] << 8)) +
 			(self.buf[PACKET_LENGTH_FIELD_OFFSET + 1] & 0xFF)
 		);
 
-	"""
-	Static method, which allows user to check the length of a packet
-	"""
 	@staticmethod
 	def get_total_length(buf):
+		"""Read the header in buf and return the total packet size in bytes."""
 		return (((buf[PACKET_LENGTH_FIELD_OFFSET] << 8)) +
 			(buf[PACKET_LENGTH_FIELD_OFFSET + 1] & 0xFF) + 
 			PACKET_LENGTH_FIELD_LENGTH +
@@ -99,21 +106,18 @@ class Packet():
 
 	@staticmethod
 	def get_header_length():
+		"""Return the combined size of the type and length fields in bytes."""
 		return PACKET_LENGTH_FIELD_LENGTH + PACKET_TYPE_FIELD_LENGTH;
 
-	"""
-	Adds attribute to the packet
-	"""
 	def add_attribute(self, attr):
+		"""Append an encoded attribute and update the packet body length."""
 		length = self.get_length();
 		offset = PACKET_ATTR_OFFSET + length;
 		self.buf[offset:offset + len(attr.get_buffer())] = attr.get_buffer();
 		self.set_length(length + len(attr.get_buffer()));
 
-	"""
-	Gets all attributes of the packet
-	"""
 	def get_attributes(self):
+		"""Decode the attributes in the order they appear in the packet."""
 		attributes = [];
 		length = self.get_length();
 		attrs_buffer = self.buf[PACKET_ATTR_OFFSET:PACKET_ATTR_OFFSET + length];
@@ -129,280 +133,220 @@ class Packet():
 			offset += ATTR_LENGTH_FIELD_LENGTH + ATTR_TYPE_FIELD_LENGTH + attr_length;
 		return attributes;
 
-"""
-VPN TLS attributes
-"""
+
 class Attribute():
-	"""
-	Initializes the attribute
-	"""
+	"""Represent a type, length and value within a VPN packet."""
+
 	def __init__(self, buf = None):
+		"""Use the supplied buffer or allocate an empty attribute header."""
 		if not buf:
 			self.buf = [0] * (ATTR_TYPE_FIELD_LENGTH + ATTR_LENGTH_FIELD_LENGTH);
 		else:
 			self.buf = buf;
 
-	"""
-	Sets the type of an attribute
-	"""
 	def set_type(self, type):
+		"""Write the one-byte attribute type."""
 		self.buf[0] = type;
 
-	"""
-	Gets the type of an attribute
-	"""
 	def get_type(self):
+		"""Return the numeric attribute type."""
 		return self.buf[0];
 
-	"""
-	Sets the length of an attribute.
-	Indeed this should be no more than 2 bytes
-	because packet length is just two bytes.
-	"""
 	def set_length(self, length):
+		"""Write the value length as a three-byte integer in network byte order.
+
+		The enclosing packet still limits the combined size of all encoded
+		attributes to the range of its two-byte body length.
+		"""
 		self.buf[ATTR_LENGTH_FIELD_OFFSET] = (length >> 16) & 0xFF;
 		self.buf[ATTR_LENGTH_FIELD_OFFSET + 1] = (length >> 8) & 0xFF;
 		self.buf[ATTR_LENGTH_FIELD_OFFSET + 2] = (length & 0xFF);
 
-	"""
-	Gets the length of an attribute
-	"""
 	def get_length(self):
+		"""Return the declared value length in bytes."""
 		return (
 			(self.buf[ATTR_LENGTH_FIELD_OFFSET + 0] << 16) + 
 			(self.buf[ATTR_LENGTH_FIELD_OFFSET + 1] << 8) + 
 			(self.buf[ATTR_LENGTH_FIELD_OFFSET + 2])
 			);
 
-	"""
-	Sets the value of an attrbiute
-	"""
 	def set_value(self, value):
+		"""Write the attribute value and update its length."""
 		self.set_length(len(value));
 		self.buf[ATTR_VALUE_FIELD_OFFSET:ATTR_VALUE_FIELD_OFFSET + len(value)] = value;
 
-
-	"""
-	Gets the value of an attribute
-	"""
 	def get_value(self):
+		"""Return the value bytes following the attribute header."""
 		length = self.get_length();
 		return self.buf[ATTR_VALUE_FIELD_OFFSET:ATTR_VALUE_FIELD_OFFSET + length];
 
-	"""
-	Returns the buffer value
-	"""
 	def get_buffer(self):
+		"""Return the underlying buffer containing the attribute header and value."""
 		return self.buf;
 
+
 class AcknowledgementPacket(Packet):
-	"""
-	Initializes the buffer
-	"""
+	"""Signal that the server accepted the client credentials."""
+
 	def __init__(self, buf = None):
+		"""Set the packet type to ACK in a new or supplied buffer."""
 		super().__init__(buf);
 		self.set_type(PACKET_TYPE_ACK);
 
+
 class NegativeAcknowledgementPacket(Packet):
-	"""
-	Initializes the buffer
-	"""
+	"""Signal that the server rejected the client credentials."""
+
 	def __init__(self, buf = None):
+		"""Set the packet type to NACK in a new or supplied buffer."""
 		super().__init__(buf);
 		self.set_type(PACKET_TYPE_NACK);
 
+
 class AuthenticationPacket(Packet):
-	"""
-	Initializes the buffer
-	"""
+	"""Carry the username and password for a client login."""
+
 	def __init__(self, buf = None):
+		"""Set the packet type to authentication in a new or supplied buffer."""
 		super().__init__(buf);
 		self.set_type(PACKET_TYPE_AUTHENTICATION);
 
-	"""
-	Sets the password
-	"""
 	def set_password(self, buf):
+		"""Append the password as a packet attribute."""
 		pass_attribute = Attribute();
 		pass_attribute.set_value(buf);
 		pass_attribute.set_type(ATTR_TYPE_PASSWORD);
 		self.add_attribute(pass_attribute);
 
-	""" 
-	Sets the username
-	"""
 	def set_username(self, buf):
+		"""Append the username as a packet attribute."""
 		username_attribute = Attribute();
 		username_attribute.set_value(buf);
 		username_attribute.set_type(ATTR_TYPE_USERNAME);
 		self.add_attribute(username_attribute);
-		
-	"""
-	Gets the username
-	"""
+
 	def get_username(self):
+		"""Return the first username, or None if absent."""
 		attributes = self.get_attributes();
 		for attribute in attributes:
 			if attribute.get_type() == ATTR_TYPE_USERNAME:
 				return attribute.get_value();
 		return None;
 
-	"""
-	Gets the password
-	"""
 	def get_password(self):
+		"""Return the first password, or None if absent."""
 		attributes = self.get_attributes();
 		for attribute in attributes:
 			if attribute.get_type() == ATTR_TYPE_PASSWORD:
 				return attribute.get_value();
 		return None;
-"""
-Configuration packet
-"""
+
+
 class ConfigurationPacket(Packet):
-	"""
-	Initializes the buffer
-	"""
+	"""Carry the network settings assigned to a VPN client."""
+
 	def __init__(self, buf = None):
+		"""Set the packet type to configuration in a new or supplied buffer."""
 		super().__init__(buf);
 		self.set_type(PACKET_TYPE_CONFIGURATION);
 
-	"""
-	Sets the netmask of the packet
-	"""
 	def set_netmask(self, buf):
+		"""Append the subnet mask as a packet attribute."""
 		netmask_attribute = Attribute();
 		netmask_attribute.set_value(buf);
 		netmask_attribute.set_type(ATTR_TYPE_NETMASK);
 		self.add_attribute(netmask_attribute);
 
-	"""
-	Gets the netmask
-	"""
 	def get_netmask(self):
+		"""Return the first subnet mask, or None if absent."""
 		attributes = self.get_attributes();
 		for attribute in attributes:
 			if attribute.get_type() == ATTR_TYPE_NETMASK:
 				return attribute.get_value();
 		return None;
 
-	"""
-	Sets default gateway
-	"""
 	def set_default_gw(self, buf):
+		"""Append the default gateway as a packet attribute."""
 		default_gw_attribute = Attribute();
 		default_gw_attribute.set_value(buf);
 		default_gw_attribute.set_type(ATTR_TYPE_DEFAULT_GATEWAY);
 		self.add_attribute(default_gw_attribute);
 
-	"""
-	Gets the default gateway
-	"""
 	def get_default_gw(self):
+		"""Return the first default gateway, or None if absent."""
 		attributes = self.get_attributes();
 		for attribute in attributes:
 			if attribute.get_type() == ATTR_TYPE_DEFAULT_GATEWAY:
 				return attribute.get_value();
 		return None;
 
-	"""
-	Sets MTU
-	"""
 	def set_mtu(self, buf):
+		"""Append the encoded MTU as a packet attribute."""
 		mtu_attribute = Attribute();
 		mtu_attribute.set_value(buf);
 		mtu_attribute.set_type(ATTR_TYPE_MTU);
 		self.add_attribute(mtu_attribute);
 
-	"""
-	Gets MTU
-	"""
 	def get_mtu(self):
+		"""Return the first encoded MTU, or None if absent."""
 		attributes = self.get_attributes();
 		for attribute in attributes:
 			if attribute.get_type() == ATTR_TYPE_MTU:
 				return attribute.get_value();
 		return None;
 
-	"""
-	Sets IPv4 address
-	"""
 	def set_ipv4_address(self, buf):
+		"""Append the assigned IPv4 address as a packet attribute."""
 		ipv4_attribute = Attribute();
 		ipv4_attribute.set_value(buf);
 		ipv4_attribute.set_type(ATTR_TYPE_IPV4_ADDRESS);
 		self.add_attribute(ipv4_attribute);
 
-	"""
-	Gets IPv4 address
-	"""
 	def get_ipv4_address(self):
+		"""Return the first assigned IPv4 address, or None if absent."""
 		attributes = self.get_attributes();
 		for attribute in attributes:
 			if attribute.get_type() == ATTR_TYPE_IPV4_ADDRESS:
 				return attribute.get_value();
 		return None;
-"""
-Data packet
-"""
+
+
 class DataPacket(Packet):
-	"""
-	Initializes the buffer
-	"""
+	"""Carry a single TUN frame as a user data attribute."""
+
 	def __init__(self, buf = None):
+		"""Set the packet type to data in a new or supplied buffer."""
 		super().__init__(buf);
 		self.set_type(PACKET_TYPE_DATA);
 
-	"""
-	Sets the payload of a packet
-	"""
 	def set_payload(self, payload):
+		"""Append the TUN frame as a packet attribute."""
 		payload_attr = Attribute();
 		payload_attr.set_value(payload);
 		payload_attr.set_type(ATTR_TYPE_USERDATA);
 		self.add_attribute(payload_attr);
 
-	"""
-	Returns payload of a packet
-	"""
 	def get_payload(self):
+		"""Return the first TUN frame, or None if absent."""
 		attributes = self.get_attributes();
 		for attribute in attributes:
 			if attribute.get_type() == ATTR_TYPE_USERDATA:
 				return attribute.get_value();
 
+
 class PingPacket(Packet):
-	"""
-	Initializes the buffer
-	"""
+	"""Represent a VPN ping request."""
+
 	def __init__(self, buf = None):
+		"""Set the packet type to ping in a new or supplied buffer."""
 		super().__init__(buf);
 		self.set_type(PACKET_TYPE_PING);
 
+
 class PongPacket(Packet):
-	"""
-	Initializes the buffer
-	"""
+	"""Represent a VPN ping response."""
+
 	def __init__(self, buf = None):
+		"""Set the packet type to pong in a new or supplied buffer."""
 		super().__init__(buf);
 		self.set_type(PACKET_TYPE_PONG);
-
-"""
-auth = AuthenticationPacket();
-auth.set_username("test");
-auth.set_password("password");
-print(''.join(auth.get_username()))
-print(''.join(auth.get_password()))
-
-configuration = ConfigurationPacket();
-configuration.set_netmask("255.255.0.0");
-configuration.set_default_gw("192.168.0.12");
-configuration.set_ipv4_address("10.0.0.1");
-print(''.join(configuration.get_default_ipv4()));
-print(''.join(configuration.get_default_gw()));
-print(''.join(configuration.get_netmask()));
-
-userdata = DataPacket();
-userdata.set_payload(bytearray("dasddadasdasdsadasdasdas", encoding="ASCII"));
-print(userdata.get_payload());
-"""

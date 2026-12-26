@@ -1,3 +1,5 @@
+"""Configure the TLS listener, tunnel network and session timeout."""
+
 config = {
 	"TUN_ADDRESS": "10.0.0.1",
 	"TUN_NETMASK": "255.255.0.0",
