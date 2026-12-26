@@ -4,8 +4,7 @@ The MTU covers the IP packet. The device prepends four bytes of flags and
 protocol information, which the VPN carries with the packet in both directions.
 """
 
-from pytun import TunTapDevice
-from time import sleep
+from contextlib import ExitStack
 
 PSEUDO_HEADER_SIZE = 0x4;
 
@@ -15,12 +14,17 @@ class Tun():
 
 	def __init__(self, name, address, netmask, mtu):
 		"""Bring up the named interface with the given IPv4 address, netmask and MTU."""
-		self.name = name;
-		self.tun = TunTapDevice(self.name);
-		self.tun.addr = address
-		self.tun.netmask = netmask
-		self.tun.mtu = mtu
-		self.tun.up();
+		from pytun import TunTapDevice
+
+		self.name = name
+		with ExitStack() as cleanup:
+			self.tun = TunTapDevice(name)
+			cleanup.callback(self.tun.close)
+			self.tun.addr = address
+			self.tun.netmask = netmask
+			self.tun.mtu = mtu
+			self.tun.up()
+			cleanup.pop_all()
 
 	def read(self, nbytes):
 		"""Read up to nbytes of packet data plus the four-byte TUN header."""

@@ -1,27 +1,35 @@
-"""Manage IPv4 forwarding and masquerading on the VPN host."""
+"""Manage the IPv4 forwarding and masquerading required by the VPN."""
 
-from os import system
+import subprocess
 
 
-class NAT():
-	"""Control host-wide forwarding and IPv4 source address translation."""
+class NAT:
+	"""Register cleanup only for settings changed by this session."""
 
-	def __init__(self):
-		"""Create a helper for the host forwarding and NAT settings."""
-		pass
+	def __init__(self, cleanup):
+		"""Use the session's cleanup stack for forwarding and NAT changes."""
+		self.cleanup = cleanup
 
 	def enable_forwarding(self):
-		"""Enable IPv4 forwarding between network interfaces."""
-		system("sysctl -w net.ipv4.ip_forward=1");
+		"""Preserve forwarding if it was already enabled."""
+		key = "net.ipv4.ip_forward"
+		value = subprocess.run(["sysctl", "-n", key], check=True, stdout=subprocess.PIPE).stdout.strip()
+		if value == b"1":
+			return
+		if value != b"0":
+			raise ValueError("Unexpected IPv4 forwarding setting")
+		subprocess.run(["sysctl", "-w", key + "=1"], check=True)
+		self.cleanup.callback(subprocess.run, ["sysctl", "-w", key + "=0"], check=True)
 
-	def masquerade_tun_interface(self):
-		"""Append a masquerading rule for traffic leaving any non-loopback interface."""
-		system("iptables -t nat -A POSTROUTING ! -o lo -j MASQUERADE");
-
-	def disable_forwarding(self):
-		"""Disable IPv4 forwarding between network interfaces."""
-		system("sysctl -w net.ipv4.ip_forward=0");
-
-	def disable_masquerade_tun_interface(self):
-		"""Remove one matching masquerading rule from the POSTROUTING chain."""
-		system("iptables -t nat -D POSTROUTING ! -o lo -j MASQUERADE");
+	def masquerade_tun_interface(self, interface, subnet=None):
+		"""Masquerade client traffic entering TUN or server traffic leaving the VPN."""
+		match = ["-o", interface] if subnet is None else ["-s", str(subnet), "!", "-o", interface]
+		cmd = ["iptables", "-t", "nat"]
+		rule = ["POSTROUTING", *match, "-j", "MASQUERADE"]
+		existing = subprocess.run([*cmd, "-C", *rule])
+		if existing.returncode == 0:
+			return
+		if existing.returncode != 1:
+			existing.check_returncode()
+		subprocess.run([*cmd, "-A", *rule], check=True)
+		self.cleanup.callback(subprocess.run, [*cmd, "-D", *rule], check=True)

@@ -25,44 +25,20 @@ __maintainer__ = "Dmitriy Kuptsov"
 __email__ = "dmitriy.kuptsov@gmail.com"
 __status__ = "development"
 
+import logging
+import os
 import socket
 import ssl
-
-import sys
-import os
-sys.path.append(os.getcwd())
-
-import threading
-
 import struct
-
-from common import packet
-from common import database
-from common import state
-from common import pool
-from common import tun
-from common import utils
-from common import tun
-from common import routing
-from common import dns
-from common import nat
-
-import config
-
-import atexit
-
-import logging
+import sys
+import threading
+from contextlib import ExitStack, suppress
+from ipaddress import IPv4Address, IPv4Network
 from logging.handlers import RotatingFileHandler
+from time import time
 
-logging.basicConfig(
-    level=logging.DEBUG,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[
-        RotatingFileHandler("vpn.log")
-    ]
-);
-
-from time import sleep, time
+sys.path.append(os.getcwd())
+from common import dns, nat, packet, routing, state, tun
 
 
 def get_default_gateway():
@@ -86,40 +62,43 @@ class Client():
 		Fill in missing server and gateway addresses in config using DNS
 		and the local routing table.
 		"""
-		self.ctx = ssl.create_default_context();
-		if config.get("CA_CERTIFICATE"):
-			self.ctx.load_verify_locations(config["CA_CERTIFICATE"]);
+		self.config = config
+		self.cleanup = ExitStack()
+		self.stopped = threading.Event()
+		self.sm = state.StateMachine()
+		self.tun_thread = None
+		self.tls_thread = None
 		hostname = config["SERVER_HOSTNAME"]
 		if not config.get("SERVER_IP"):
 			config["SERVER_IP"] = socket.gethostbyname(hostname)
-			logging.debug("Using %s as server IP ..." % config["SERVER_IP"])
-		self.sock = socket.create_connection((config["SERVER_IP"], config["SERVER_PORT"]));
-		self.ctx.check_hostname = True;
-		self.secure_socket = self.ctx.wrap_socket(self.sock, server_hostname=hostname, server_side=False);
-		self.sm = state.StateMachine();
-		self.sm.connected();
-		self.data_timeout = time() + config["DATA_TIMEOUT"];
-		self.buffer_size = config["BUFFER_SIZE"];
 		if not config.get("DEFAULT_GW"):
 			config["DEFAULT_GW"] = get_default_gateway()
-			if not config["DEFAULT_GW"]:
-				raise Exception('Could not determine default gateway, please configure manually')
-			logging.debug("Using %s as default gateway ..." % config["DEFAULT_GW"])
-		self.default_gw = config["DEFAULT_GW"];
-		self.dns_server = config["DNS_SERVER"];
-		self.server_ip = config["SERVER_IP"];
+		if not config["DEFAULT_GW"]:
+			raise ValueError("Could not determine the default gateway")
 
-		self.secure_socket_buffer = [];
+		self.default_gw = str(IPv4Address(config["DEFAULT_GW"]))
+		self.dns_server = str(IPv4Address(config["DNS_SERVER"]))
+		self.server_ip = str(IPv4Address(config["SERVER_IP"]))
+		self.ctx = ssl.create_default_context()
+		if config.get("CA_CERTIFICATE"):
+			self.ctx.load_verify_locations(config["CA_CERTIFICATE"])
+		with socket.create_connection((self.server_ip, config["SERVER_PORT"]), timeout=10) as sock:
+			self.secure_socket = self.ctx.wrap_socket(sock, server_hostname=hostname)
+		self.cleanup.callback(self._close_tls)
+		self.reader = packet.PacketReader(self.secure_socket, config["BUFFER_SIZE"])
+		self.sm.connected()
 
-		self.routing_ = routing.Routing();
-		self.dns_ = dns.DNS();
-		self.nat_ = nat.NAT();
+	def _close_tls(self):
+		"""Wake a worker blocked on the socket before closing the connection."""
+		with suppress(OSError):
+			self.secure_socket.shutdown(socket.SHUT_RDWR)
+		self.secure_socket.close()
 
 	def write_to_tun(self, payload):
 		"""Write a nonempty frame from the server to the local TUN device."""
 		if not payload:
 			return;
-		self.tun.write(bytes(bytearray(payload)));
+		self.tun.write(bytes(payload))
 
 	def write_to_secure_socket(self, payload):
 		"""Wrap a TUN frame in a data packet and send it to the server."""
@@ -127,31 +106,16 @@ class Client():
 			return;
 		userdata = packet.DataPacket();
 		userdata.set_payload(payload);
-		self.secure_socket.send(userdata.get_buffer());
-		self.data_timeout = time() + config["DATA_TIMEOUT"];
+		self.secure_socket.sendall(userdata.get_buffer())
+		self.data_timeout = time() + self.config["DATA_TIMEOUT"]
 
 	def read_from_secure_socket(self):
-		"""Read from TLS and return at most one encapsulated TUN frame.
-
-		Return None if the next packet is incomplete or lacks a payload.
-		Raise an exception if the peer closes the stream.
-		"""
-		buf = bytearray(self.secure_socket.recv(self.buffer_size));
-		if len(buf) == 0:
-			raise Exception("Socket was closed");
-		self.data_timeout = time() + config["DATA_TIMEOUT"];
-		self.secure_socket_buffer += buf;
-		if len(self.secure_socket_buffer) <= packet.Packet.get_header_length():
-			return None;
-		packet_length = packet.Packet.get_total_length(self.secure_socket_buffer);
-		if packet_length > len(self.secure_socket_buffer):
-			return None;
-		buf = self.secure_socket_buffer[0:packet_length];
-		self.secure_socket_buffer = self.secure_socket_buffer[packet_length:];
-		userdata = packet.DataPacket(buf);
+		"""Read one data packet and return its encapsulated TUN frame."""
+		userdata = packet.DataPacket(self.reader.read())
 		if userdata.get_type() != packet.PACKET_TYPE_DATA:
-			return None;
-		return userdata.get_payload();
+			raise ValueError("Expected a data packet")
+		self.data_timeout = time() + self.config["DATA_TIMEOUT"]
+		return userdata.get_payload()
 
 	def read_from_tun(self):
 		"""Return a TUN frame including its four-byte packet information header."""
@@ -160,27 +124,22 @@ class Client():
 
 	def tun_loop(self):
 		"""Forward frames from the TLS connection to the local TUN device."""
-		logging.debug("Starting to read from TLS socket...")
-		while self.sm != None and not self.sm.is_stalled():
-			try:
-				self.write_to_tun(self.read_from_secure_socket());
-			except:
-				logging.debug("Connection was closed in TUN loop, please restart the client...")
-				self.sm.stalled();
-				self.tun.close();
-		logging.debug("TUN loop completed...")
+		self._forward(self.read_from_secure_socket, self.write_to_tun)
 
 	def tls_loop(self):
 		"""Forward frames from the local TUN device to the TLS connection."""
-		logging.debug("Starting to read from tun device....")
-		while self.sm != None and not self.sm.is_stalled():
-			try:
-				self.write_to_secure_socket(self.read_from_tun());
-			except:
-				logging.debug("Connection was closed TLS loop, please restart the client...");
-				self.sm.stalled();
-				self.tun.close();
-		logging.debug("TLS loop completed...")
+		self._forward(self.read_from_tun, self.write_to_secure_socket)
+
+	def _forward(self, read, write):
+		"""Signal the main thread to perform cleanup if either worker fails."""
+		try:
+			while not self.stopped.is_set():
+				write(read())
+		except Exception:
+			if not self.stopped.is_set():
+				logging.exception("VPN forwarding stopped")
+				self.sm.stalled()
+				self.stopped.set()
 
 	def status_loop(self):
 		"""Report the session state and worker status on the loopback interface."""
@@ -194,10 +153,10 @@ class Client():
 				command = conn.recv(100);
 				command=command.decode("ASCII").strip()
 				if command == "status":
-					conn.send("Status: \n".encode("ASCII"))
-					conn.send(("State: %s \n" % (str(self.sm))).encode("ASCII"))
-					conn.send(("TUN thread: %s \n" % (self.tun_thread.is_alive())).encode("ASCII"))
-					conn.send(("TLS thread: %s \n" % (self.tls_thread.is_alive())).encode("ASCII"))
+					conn.sendall("Status: \n".encode("ASCII"))
+					conn.sendall(("State: %s \n" % (str(self.sm))).encode("ASCII"))
+					conn.sendall(("TUN thread: %s \n" % (bool(self.tun_thread and self.tun_thread.is_alive()))).encode("ASCII"))
+					conn.sendall(("TLS thread: %s \n" % (bool(self.tls_thread and self.tls_thread.is_alive()))).encode("ASCII"))
 					logging.critical("State: %s \n" % (str(self.sm)))
 					print("State: %s \n" % (str(self.sm)))
 				elif command.strip() == "exit" or command.strip() == "":
@@ -205,103 +164,85 @@ class Client():
 					reading = False;
 		s.close()
 
+	def _authenticate(self):
+		"""Send credentials and wait for an explicit acknowledgement."""
+		request = packet.AuthenticationPacket()
+		request.set_username(self.config["USERNAME"].encode("ascii"))
+		request.set_password(self.config["PASSWORD"].encode("ascii"))
+		self.secure_socket.sendall(request.get_buffer())
+		self.sm.waiting_for_authentication()
+		reply = packet.Packet(self.reader.read())
+		if reply.get_type() != packet.PACKET_TYPE_ACK or reply.get_length():
+			raise ValueError("Authentication failed or unexpected reply")
+		self.sm.authenticated()
+
+	def _configure(self):
+		"""Validate the entire configuration before changing the host network."""
+		settings = packet.ConfigurationPacket(self.reader.read())
+		if settings.get_type() != packet.PACKET_TYPE_CONFIGURATION:
+			raise ValueError("Expected a configuration packet")
+		address = settings.get_ipv4_address()
+		netmask = settings.get_netmask()
+		mtu = settings.get_mtu()
+		if not address or not netmask or not mtu or len(mtu) != packet.MTU.size:
+			raise ValueError("Incomplete tunnel configuration")
+		address = IPv4Address(address.decode("ascii"))
+		mask = IPv4Address(netmask.decode("ascii"))
+		network = IPv4Network((address, str(mask)), strict=False)
+		if network.netmask != mask or address in (network.network_address, network.broadcast_address):
+			raise ValueError("Invalid tunnel address or netmask")
+		self.tun_mtu, = packet.MTU.unpack(mtu)
+		# The packet body includes an attribute header and the TUN packet info.
+		if not 68 <= self.tun_mtu <= 65535 - packet.ATTR_VALUE_FIELD_OFFSET - tun.PSEUDO_HEADER_SIZE:
+			raise ValueError("Invalid tunnel MTU")
+
+		interface = self.config["TUN_NAME"]
+		routes = routing.Routing(self.cleanup)
+		routes.configure_tunnel_route(self.server_ip, self.default_gw)
+		self.tun = tun.Tun(interface, str(address), str(network.netmask), self.tun_mtu)
+		self.cleanup.callback(self.tun.close)
+		routes.configure_default_route(interface)
+		dns.DNS(self.cleanup).configure_dns(self.dns_server)
+		forwarding = nat.NAT(self.cleanup)
+		forwarding.enable_forwarding()
+		forwarding.masquerade_tun_interface(interface)
+		self.sm.configured()
+
 	def loop(self):
-		"""Authenticate, configure the gateway and monitor the forwarding threads."""
-		while True:
-			if self.sm.is_unknown():
-				logging.debug("unknown....")
-				continue;
-			elif self.sm.is_connected():
-				logging.debug("Sending authentication data...");
-				p = packet.AuthenticationPacket();
-				p.set_username(bytearray(config["USERNAME"], encoding="ASCII"));
-				p.set_password(bytearray(config["PASSWORD"], encoding="ASCII"));
-				self.secure_socket.send(p.get_buffer());
-				self.sm.waiting_for_authentication();
-			elif self.sm.is_waiting_for_authentication():
-				buf = bytearray(self.secure_socket.recv(self.buffer_size));
-				if len(buf) > 0:
-					p = packet.Packet(buf);
-					if p.get_type() == packet.PACKET_TYPE_ACK:
-						logging.debug("Authentication succeeded...");
-						self.sm.authenticated();
-					elif p.get_type() == packet.PACKET_TYPE_NACK:
-						logging.debug("Authentication failed...");
-						self.sm.stalled();
-						self.secure_socket.close();
-						continue;
-				else:
-					logging.debug("invalid authentication packet...")
-					self.sm.stalled();
-					self.secure_socket.close();
-					continue;
-			elif self.sm.is_authenticated():
-				buf = bytearray(self.secure_socket.recv(self.buffer_size));
-				if len(buf) > 0:
-					p = packet.ConfigurationPacket(buf);
-					if p.get_type() != packet.PACKET_TYPE_CONFIGURATION:
-						self.sm.stalled();
-						logging.debug("Got invalid configuration packet...")
-						self.secure_socket.close();
-						continue;
-					logging.debug("Got configuration packet...")
-					if (utils.Utils.check_buffer_is_empty(p.get_ipv4_address()) or
-						utils.Utils.check_buffer_is_empty(p.get_netmask()) or
-						utils.Utils.check_buffer_is_empty(p.get_mtu())):
-						logging.debug("Invalid configuration");
-						self.sm.stalled();
-						self.secure_socket.close();
-						continue;
-					self.tun = tun.Tun(config["TUN_NAME"],
-						bytearray(p.get_ipv4_address()).decode(encoding="ASCII"),
-						bytearray(p.get_netmask()).decode(encoding="ASCII"),
-						struct.unpack("I", bytearray(p.get_mtu()))[0]);
-					self.tun_mtu = struct.unpack("I", bytearray(p.get_mtu()))[0];
-					self.routing_.configure_default_route(bytearray(p.get_ipv4_address()).decode(encoding="ASCII"));
-					self.routing_.configure_tunnel_route(self.server_ip, self.default_gw);
-					self.dns_.configure_dns(self.dns_server);
-					self.nat_.enable_forwarding();
-					self.nat_.masquerade_tun_interface();
-					self.sm.configured();
-				else:
-					logging.debug("Empty buffer...")
-					self.sm.stalled();
-					self.secure_socket.close();
-					continue;
-			elif self.sm.is_configured():
-				self.tun_thread = threading.Thread(target = self.tun_loop, daemon = True);
-				self.tls_thread = threading.Thread(target = self.tls_loop, daemon = True);
-				self.tun_thread.start();
-				self.tls_thread.start();
-				self.sm.running();
-				logging.debug("Configured......")
-			elif self.sm.is_running():
-				if self.data_timeout < time():
-					self.sm.stalled()
-					logging.debug("TIMEOUT....")
-				sleep(10);
-				logging.debug("running periodic task....")
-				print(self.sm.is_running())
-			elif self.sm.is_stalled():
-				logging.debug("Exiting the main loop")
-				sleep(10)
-				self.routing_.restore_default_route(self.default_gw);
-				self.nat_.disable_masquerade_tun_interface();
-				self.nat_.disable_forwarding();
-				logging.debug("Exiting the main loop ....")
-				break;
+		"""Authenticate, configure the gateway and monitor both forwarding workers."""
+		try:
+			self._authenticate()
+			self._configure()
+			self.secure_socket.settimeout(None)
+			self.data_timeout = time() + self.config["DATA_TIMEOUT"]
+			self.tun_thread = threading.Thread(target=self.tun_loop, daemon=True)
+			self.tls_thread = threading.Thread(target=self.tls_loop, daemon=True)
+			self.sm.running()
+			self.tun_thread.start()
+			if not self.stopped.is_set():
+				self.tls_thread.start()
+			while not self.stopped.wait(10):
+				if self.data_timeout <= time():
+					logging.warning("Tunnel timed out")
+					break
+		finally:
+			self.exit_handler()
 
 	def exit_handler(self):
-		"""Restore the default route, remove masquerading and disable forwarding."""
-		self.routing_.restore_default_route(self.default_gw);
-		self.nat_.disable_masquerade_tun_interface();
-		self.nat_.disable_forwarding();
+		"""Stop workers and undo only this client's successful changes, once."""
+		self.stopped.set()
+		self.sm.stalled()
+		self.cleanup.close()
 
-from config import config
-client = Client(config);
 
-atexit.register(client.exit_handler);
-thread_status = threading.Thread(target=client.status_loop, daemon = True);
-thread_status.start()
-client.loop();
-logging.debug("Exiting the main loop....")
+if __name__ == "__main__":
+	from config import config
+
+	logging.basicConfig(
+		level=logging.DEBUG,
+		format="%(asctime)s [%(levelname)s] %(message)s",
+		handlers=[RotatingFileHandler("vpn.log")],
+	)
+	client = Client(config)
+	threading.Thread(target=client.status_loop, daemon=True).start()
+	client.loop()

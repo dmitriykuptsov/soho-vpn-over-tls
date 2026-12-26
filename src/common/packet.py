@@ -3,7 +3,7 @@
 Each packet starts with a two-byte type and a two-byte body length. The body
 contains attributes with a one-byte type, a three-byte length and a value.
 Lengths are in bytes and exclude the corresponding header. All header fields
-use network byte order.
+use network byte order, as does the four-byte tunnel MTU.
 
 >>> auth = AuthenticationPacket()
 >>> auth.set_username(b"guest")
@@ -19,6 +19,9 @@ b'10.0.0.2'
 >>> bytes(DataPacket(data.get_buffer()).get_payload())
 b'payload'
 """
+
+import struct
+
 
 # Packet header field sizes and offsets
 PACKET_LENGTH_FIELD_LENGTH = 0x2;
@@ -54,18 +57,48 @@ PACKET_TYPE_NACK           = 0x5;
 PACKET_TYPE_PING           = 0x6;
 PACKET_TYPE_PONG           = 0x7;
 
-import struct
+MTU = struct.Struct("!I")
+
+
+class PacketReader:
+	"""Read whole VPN packets from TLS while retaining bytes for the next packet."""
+
+	def __init__(self, sock, buffer_size):
+		"""Keep a separate receive buffer for each TLS stream."""
+		self.sock = sock
+		self.buffer_size = buffer_size
+		self.buffer = bytearray()
+
+	def read(self):
+		"""Return one full packet, including the original header."""
+		while True:
+			if len(self.buffer) >= Packet.get_header_length():
+				size = Packet.get_total_length(self.buffer)
+				if len(self.buffer) >= size:
+					frame = self.buffer[:size]
+					del self.buffer[:size]
+					return frame
+			chunk = self.sock.recv(self.buffer_size)
+			if not chunk:
+				raise EOFError("TLS connection closed while reading a packet")
+			self.buffer.extend(chunk)
 
 
 class Packet():
 	"""Represent a VPN packet with a fixed header and variable-length attributes."""
 
-	def __init__(self, buf = None):
-		"""Use the supplied buffer or allocate an empty packet header."""
-		if not buf:
-			self.buf = [0] * (PACKET_LENGTH_FIELD_LENGTH + PACKET_TYPE_FIELD_LENGTH);
+	packet_type = None
+
+	def __init__(self, buf=None):
+		"""Set the type for outgoing packets and preserve the header on receipt."""
+		if buf is None:
+			self.buf = [0] * self.get_header_length()
+			if self.packet_type is not None:
+				self.set_type(self.packet_type)
 		else:
-			self.buf = buf;
+			if len(buf) < self.get_header_length() or len(buf) != self.get_total_length(buf):
+				raise ValueError("Invalid packet length")
+			self.buf = buf
 
 	def get_buffer(self):
 		"""Return a bytearray copy of the complete packet."""
@@ -123,14 +156,18 @@ class Packet():
 		attrs_buffer = self.buf[PACKET_ATTR_OFFSET:PACKET_ATTR_OFFSET + length];
 		offset = 0;
 		while offset < length:
+			if length - offset < ATTR_VALUE_FIELD_OFFSET:
+				raise ValueError("Incomplete attribute header")
 			attr_length = (
 				((attrs_buffer[offset + ATTR_LENGTH_FIELD_OFFSET] << 16)) +
 				((attrs_buffer[offset + ATTR_LENGTH_FIELD_OFFSET + 1] << 8)) +
 				((attrs_buffer[offset + ATTR_LENGTH_FIELD_OFFSET + 2]) & 0xFF)
 				);
-			attribute = Attribute(attrs_buffer[offset: offset + ATTR_LENGTH_FIELD_LENGTH + ATTR_TYPE_FIELD_LENGTH + attr_length]);
-			attributes.append(attribute);
-			offset += ATTR_LENGTH_FIELD_LENGTH + ATTR_TYPE_FIELD_LENGTH + attr_length;
+			end = offset + ATTR_VALUE_FIELD_OFFSET + attr_length
+			if end > length:
+				raise ValueError("Attribute exceeds packet length")
+			attributes.append(Attribute(attrs_buffer[offset:end]))
+			offset = end
 		return attributes;
 
 
@@ -188,28 +225,19 @@ class Attribute():
 class AcknowledgementPacket(Packet):
 	"""Signal that the server accepted the client credentials."""
 
-	def __init__(self, buf = None):
-		"""Set the packet type to ACK in a new or supplied buffer."""
-		super().__init__(buf);
-		self.set_type(PACKET_TYPE_ACK);
+	packet_type = PACKET_TYPE_ACK
 
 
 class NegativeAcknowledgementPacket(Packet):
 	"""Signal that the server rejected the client credentials."""
 
-	def __init__(self, buf = None):
-		"""Set the packet type to NACK in a new or supplied buffer."""
-		super().__init__(buf);
-		self.set_type(PACKET_TYPE_NACK);
+	packet_type = PACKET_TYPE_NACK
 
 
 class AuthenticationPacket(Packet):
 	"""Carry the username and password for a client login."""
 
-	def __init__(self, buf = None):
-		"""Set the packet type to authentication in a new or supplied buffer."""
-		super().__init__(buf);
-		self.set_type(PACKET_TYPE_AUTHENTICATION);
+	packet_type = PACKET_TYPE_AUTHENTICATION
 
 	def set_password(self, buf):
 		"""Append the password as a packet attribute."""
@@ -245,10 +273,7 @@ class AuthenticationPacket(Packet):
 class ConfigurationPacket(Packet):
 	"""Carry the network settings assigned to a VPN client."""
 
-	def __init__(self, buf = None):
-		"""Set the packet type to configuration in a new or supplied buffer."""
-		super().__init__(buf);
-		self.set_type(PACKET_TYPE_CONFIGURATION);
+	packet_type = PACKET_TYPE_CONFIGURATION
 
 	def set_netmask(self, buf):
 		"""Append the subnet mask as a packet attribute."""
@@ -314,10 +339,7 @@ class ConfigurationPacket(Packet):
 class DataPacket(Packet):
 	"""Carry a single TUN frame as a user data attribute."""
 
-	def __init__(self, buf = None):
-		"""Set the packet type to data in a new or supplied buffer."""
-		super().__init__(buf);
-		self.set_type(PACKET_TYPE_DATA);
+	packet_type = PACKET_TYPE_DATA
 
 	def set_payload(self, payload):
 		"""Append the TUN frame as a packet attribute."""
@@ -337,16 +359,10 @@ class DataPacket(Packet):
 class PingPacket(Packet):
 	"""Represent a VPN ping request."""
 
-	def __init__(self, buf = None):
-		"""Set the packet type to ping in a new or supplied buffer."""
-		super().__init__(buf);
-		self.set_type(PACKET_TYPE_PING);
+	packet_type = PACKET_TYPE_PING
 
 
 class PongPacket(Packet):
 	"""Represent a VPN ping response."""
 
-	def __init__(self, buf = None):
-		"""Set the packet type to pong in a new or supplied buffer."""
-		super().__init__(buf);
-		self.set_type(PACKET_TYPE_PONG);
+	packet_type = PACKET_TYPE_PONG

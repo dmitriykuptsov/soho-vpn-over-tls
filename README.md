@@ -66,6 +66,19 @@ $ git clone https://github.com/dmitriykuptsov/soho-vpn-over-tls.git
 
 # Configuration
 
+Upgrade the client and server together. Both now encode the tunnel MTU as a
+four-byte unsigned integer in network byte order. Older releases used the
+host's byte order, which is incompatible on little-endian machines.
+
+The gateway needs the `ip`, `sysctl` and `iptables` commands and a writable
+`/etc/resolv.conf`. The client keeps the original default route, routes the
+server through the original gateway and adds two temporary IPv4 routes
+(`0.0.0.0/1` and `128.0.0.0/1`) through TUN. On setup failure or normal exit
+it removes its changes and preserves pre-existing routes and NAT rules.
+
+The server allows up to 16 simultaneous TLS handshakes, each with a
+10-second timeout. Connections above that limit are closed immediately.
+
 If needed, on server machine go to the directory vpn_over_tls/src/server and modify the 
 IP address of the tun interface in config.py file (currently it is set to 10.0.0.1, you may leave it as it is
 if there is no conflict with your local IP address).
@@ -121,6 +134,13 @@ $ sudo ip route add default via <IP address of SOHO TLS VPN box>
 ```
 
 # Testing the VPN
+
+Run the regression tests from the repository root. They simulate TUN devices
+and host network commands and need no root privileges.
+
+```sh
+python3 -m unittest discover -s tests -v
+```
 
 Now you should have VPN up and running. Now, lets make few tests.
 
