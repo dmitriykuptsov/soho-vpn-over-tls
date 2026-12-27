@@ -2,8 +2,6 @@
 
 from hashlib import sha256
 
-from binascii import hexlify
-
 from sys import argv
 
 import sys
@@ -25,11 +23,8 @@ if len(argv) != 2:
 
 
 def generate_hashed_password(password, salt):
-	"""Return the salted password digest as hexadecimal ASCII bytes."""
-	hash = sha256();
-	salted_password = password + salt;
-	hash.update(salted_password.encode('ascii'));
-	return hexlify(hash.digest());
+	"""Return the hexadecimal password digest for a database record."""
+	return sha256((password + salt).encode("ascii")).hexdigest()
 
 password = argv[1];
 salt = config.config["SALT"];

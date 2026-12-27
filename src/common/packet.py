@@ -69,19 +69,25 @@ class PacketReader:
 		self.buffer_size = buffer_size
 		self.buffer = bytearray()
 
-	def read(self):
-		"""Return one full packet, including the original header."""
-		while True:
-			if len(self.buffer) >= Packet.get_header_length():
-				size = Packet.get_total_length(self.buffer)
-				if len(self.buffer) >= size:
-					frame = self.buffer[:size]
-					del self.buffer[:size]
-					return frame
+	def _fill(self, size):
+		"""Buffer at least size bytes, keeping any additional data for later."""
+		while len(self.buffer) < size:
 			chunk = self.sock.recv(self.buffer_size)
 			if not chunk:
 				raise EOFError("TLS connection closed while reading a packet")
 			self.buffer.extend(chunk)
+
+	def read_exactly(self, size):
+		"""Consume a fixed-size message without interpreting its length field."""
+		self._fill(size)
+		frame = self.buffer[:size]
+		del self.buffer[:size]
+		return frame
+
+	def read(self):
+		"""Return one full packet, including the original header."""
+		self._fill(Packet.get_header_length())
+		return self.read_exactly(Packet.get_total_length(self.buffer))
 
 
 class Packet():

@@ -53,6 +53,10 @@ def get_default_gateway():
             return socket.inet_ntoa(struct.pack("<L", int(fields[2], 16)))
 
 
+class AuthenticationError(ValueError):
+	"""The VPN login exchange failed before tunnel setup."""
+
+
 class Client():
 	"""Manage the TLS connection and the local end of the VPN tunnel."""
 
@@ -169,11 +173,31 @@ class Client():
 		request = packet.AuthenticationPacket()
 		request.set_username(self.config["USERNAME"].encode("ascii"))
 		request.set_password(self.config["PASSWORD"].encode("ascii"))
-		self.secure_socket.sendall(request.get_buffer())
-		self.sm.waiting_for_authentication()
-		reply = packet.Packet(self.reader.read())
-		if reply.get_type() != packet.PACKET_TYPE_ACK or reply.get_length():
-			raise ValueError("Authentication failed or unexpected reply")
+		peer = f"{self.server_ip}:{self.config['SERVER_PORT']}"
+		size = packet.Packet.get_header_length()
+		try:
+			self.secure_socket.sendall(request.get_buffer())
+			self.sm.waiting_for_authentication()
+			# ACK and NACK have no body. An HTTP response would otherwise make
+			# the packet reader wait for 0x5450 bytes based on the letters 'TP'.
+			reply = self.reader.read_exactly(size)
+		except (EOFError, ConnectionError, ssl.SSLEOFError) as error:
+			raise AuthenticationError(
+				f"TLS connection to {peer} closed during VPN authentication "
+				f"({len(self.reader.buffer)} of {size} reply bytes received). "
+				"Check the VPN server logs and verify the server address and port."
+			) from error
+		except socket.timeout as error:
+			raise AuthenticationError(f"VPN authentication timed out with {peer}") from error
+		if reply == b"HTTP":
+			raise AuthenticationError(
+				f"Received an HTTP response from {peer}. Check that the address and port "
+				"connect to the VPN server."
+			)
+		if reply == packet.NegativeAcknowledgementPacket().get_buffer():
+			raise AuthenticationError(f"VPN server {peer} rejected the login. Check the credentials.")
+		if reply != packet.AcknowledgementPacket().get_buffer():
+			raise AuthenticationError(f"Unexpected VPN authentication reply from {peer}")
 		self.sm.authenticated()
 
 	def _configure(self):
@@ -193,8 +217,15 @@ class Client():
 			raise ValueError("Invalid tunnel address or netmask")
 		self.tun_mtu, = packet.MTU.unpack(mtu)
 		# The packet body includes an attribute header and the TUN packet info.
-		if not 68 <= self.tun_mtu <= 65535 - packet.ATTR_VALUE_FIELD_OFFSET - tun.PSEUDO_HEADER_SIZE:
-			raise ValueError("Invalid tunnel MTU")
+		max_mtu = 65535 - packet.ATTR_VALUE_FIELD_OFFSET - tun.PSEUDO_HEADER_SIZE
+		if not 68 <= self.tun_mtu <= max_mtu:
+			# Older servers sent native-endian uint32 values. Valid MTUs fit
+			# in 16 bits, so only one byte order can yield a valid value.
+			legacy_mtu = int.from_bytes(mtu, "little")
+			if not 68 <= legacy_mtu <= max_mtu:
+				raise ValueError(f"Invalid tunnel MTU {self.tun_mtu} (expected 68 to {max_mtu})")
+			self.tun_mtu = legacy_mtu
+			logging.warning("Using legacy little-endian MTU %d. Upgrade the VPN server.", legacy_mtu)
 
 		interface = self.config["TUN_NAME"]
 		routes = routing.Routing(self.cleanup)
@@ -245,4 +276,8 @@ if __name__ == "__main__":
 	)
 	client = Client(config)
 	threading.Thread(target=client.status_loop, daemon=True).start()
-	client.loop()
+	try:
+		client.loop()
+	except AuthenticationError as error:
+		logging.error("%s", error)
+		sys.exit(str(error))

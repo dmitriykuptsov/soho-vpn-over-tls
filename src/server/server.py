@@ -112,6 +112,7 @@ class Server():
 			sock.close()  # A successful wrap transfers the descriptor to secure.
 		with secure:
 			secure.settimeout(120)
+			logging.info("TLS handshake complete, waiting for VPN authentication")
 			Connection(secure, self.database, self).loop()
 
 	def loop(self):
@@ -240,8 +241,12 @@ class Connection():
 		request = packet.AuthenticationPacket(self.reader.read())
 		if request.get_type() != packet.PACKET_TYPE_AUTHENTICATION:
 			return False
-		username, password = request.get_username(), request.get_password()
-		if not username or not password:
+		try:
+			username, password = request.get_username(), request.get_password()
+		except ValueError:
+			# A complete login packet with invalid attributes still needs a NACK.
+			return False
+		if not username or not password or not username.isascii() or not password.isascii():
 			return False
 		try:
 			return self.database.is_authentic(username, password, self.salt)
@@ -267,10 +272,12 @@ class Connection():
 		"""Authenticate, configure and run one session, releasing its lease on failure."""
 		try:
 			if not self._authenticate():
+				logging.warning("VPN authentication rejected")
 				self.client_socket.sendall(packet.NegativeAcknowledgementPacket().get_buffer())
 				return
 			self.sm.authenticated()
 			self.client_socket.sendall(packet.AcknowledgementPacket().get_buffer())
+			logging.info("VPN authentication accepted")
 			self._configure()
 			self.tun_thread = threading.Thread(target=self.tun_loop, daemon=True)
 			self.tls_thread = threading.Thread(target=self.tls_loop, daemon=True)
@@ -290,6 +297,7 @@ class Connection():
 if __name__ == "__main__":
 	from config import config
 
+	logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(threadName)s %(message)s")
 	server = Server(config, database.FileDatabase("./server/database.dat"))
 	try:
 		server.loop()
